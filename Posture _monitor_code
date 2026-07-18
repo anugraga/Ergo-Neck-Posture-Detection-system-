@@ -1,0 +1,142 @@
+#include <Wire.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+#define SERVICE_UUID        "12345678-1234-1234-1234-1234567890ab"
+#define CHARACTERISTIC_UUID "abcd1234-5678-1234-5678-1234567890ab"
+
+const int MPU_addr = 0x68;
+const int buzzerPin = 25;
+
+int16_t AcX, AcY, AcZ;
+float pitch, roll;
+
+BLECharacteristic *pCharacteristic;
+bool deviceConnected = false;
+
+unsigned long badPostureStart = 0;
+bool postureTimerStarted = false;
+
+class MyServerCallbacks: public BLEServerCallbacks {
+
+  void onConnect(BLEServer* pServer) {
+    deviceConnected = true;
+    Serial.println("Device Connected");
+  };
+
+  void onDisconnect(BLEServer* pServer) {
+    deviceConnected = false;
+    Serial.println("Device Disconnected");
+    pServer->startAdvertising();
+  }
+};
+
+void setup() {
+
+  Serial.begin(115200);
+
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, LOW);
+
+  Wire.begin(21,22);
+
+  // Wake MPU6050
+  Wire.beginTransmission(MPU_addr);
+  Wire.write(0x6B);
+  Wire.write(0);
+  Wire.endTransmission(true);
+
+  Serial.println("MPU6050 Initialized");
+
+  // BLE Setup
+  BLEDevice::init("Posture_Monitor");
+
+  BLEServer *pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+
+  pCharacteristic = pService->createCharacteristic(
+                      CHARACTERISTIC_UUID,
+                      BLECharacteristic::PROPERTY_NOTIFY |
+                      BLECharacteristic::PROPERTY_READ
+                    );
+
+  pCharacteristic->addDescriptor(new BLE2902());
+  pCharacteristic->setValue("SYSTEM_READY");
+
+  pService->start();
+
+  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->start();
+
+  Serial.println("BLE Advertising Started");
+}
+
+void loop() {
+
+  // Read MPU6050
+  Wire.beginTransmission(MPU_addr);
+  Wire.write(0x3B);
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU_addr,6,true);
+
+  AcX = Wire.read()<<8 | Wire.read();
+  AcY = Wire.read()<<8 | Wire.read();
+  AcZ = Wire.read()<<8 | Wire.read();
+
+  float Ax = AcX / 16384.0;
+  float Ay = AcY / 16384.0;
+  float Az = AcZ / 16384.0;
+
+  pitch = atan2(-Ax, sqrt(Ay*Ay + Az*Az)) * 180 / PI;
+  roll  = atan2(Ay, Az) * 180 / PI;
+
+  Serial.print("Pitch: ");
+  Serial.print(pitch);
+  Serial.print(" Roll: ");
+  Serial.println(roll);
+
+  bool badPosture = (abs(pitch) > 25 || abs(roll) > 25);
+
+  if(badPosture){
+
+    if(!postureTimerStarted){
+      badPostureStart = millis();
+      postureTimerStarted = true;
+    }
+
+    if(millis() - badPostureStart >= 10000){
+
+      digitalWrite(buzzerPin, HIGH);
+
+      if(deviceConnected){
+        pCharacteristic->setValue("BAD_POSTURE_ALERT");
+        pCharacteristic->notify();
+      }
+    }
+
+  }
+  else{
+
+    postureTimerStarted = false;
+    digitalWrite(buzzerPin, LOW);
+
+    if(deviceConnected){
+
+      String data = "NORMAL_POSTURE Pitch:"
+                    + String(pitch,1)
+                    + " Roll:"
+                    + String(roll,1);
+
+      pCharacteristic->setValue(data.c_str());
+      pCharacteristic->notify();
+    }
+
+  }
+
+  delay(200);
+}
